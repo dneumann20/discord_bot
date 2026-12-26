@@ -452,6 +452,38 @@ async def yeet_and_ban(ctx, user_id: str):
         await ctx.respond(f"Failed to ban user: {e}", ephemeral=True)
 
 
+@bot.slash_command(guild_ids=[BOT_HOEHLE], description='List added birthdays.')
+@commands.has_any_role(ADMIN_ROLE, BOTBAKA_ADMIN_ROLE)
+async def list_bdays(ctx):
+    await ctx.defer()
+
+    async with DB_LOCK:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""SELECT id, day, month FROM birthdays ORDER BY month, day""")
+            rows = cursor.fetchall()
+
+    if not rows:
+        await ctx.followup.send("No birthdays added.")
+        return
+
+    birthday_list = []
+
+    for user_id, day, month in rows:
+        try:
+            user = await bot.fetch_user(int(user_id))
+            username = user.display_name
+        except discord.NotFound:
+            username = f"Unknown user ({user_id})"
+        except discord.HTTPException:
+            username = f"User ID {user_id} (error)"
+
+        birthday_list.append(f"{username}: {day}. {calendar.month_name[month]}")
+
+    response = "Registered birthdays:\n\n" + "\n".join(birthday_list)
+    await ctx.followup.send(response)
+
+
 @bot.slash_command(guild_ids=[BOT_HOEHLE], description='Shutdown Bot.')
 @commands.has_any_role(ADMIN_ROLE, BOTBAKA_ADMIN_ROLE)
 async def shutdown(ctx):
