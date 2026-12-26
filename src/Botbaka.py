@@ -4,6 +4,7 @@ import sys
 from zoneinfo import ZoneInfo
 import discord
 import os
+import re
 from discord.ext import tasks, commands
 import json
 from datetime import datetime, timedelta
@@ -11,40 +12,44 @@ from datetime import time
 import calendar
 from discord import Option
 from dotenv import load_dotenv
+from contextlib import closing
 import sqlite3
 
-role_message_file = 'rolemessage.json'
-logfile = 'Bot.log'
+ROLE_MESSAGE_FILE = 'rolemessage.json'
 DB_PATH = 'data.db'
 
 role_message_id = None
 
 role_message = []
-if os.path.isfile(role_message_file):
-    with open(role_message_file, 'r') as file:
+if os.path.isfile(ROLE_MESSAGE_FILE):
+    with open(ROLE_MESSAGE_FILE, 'r') as file:
         try:
             role_json = json.load(file)
             role_message_id = role_json[0]['role_message_id']
         except:
             pass
 
-if not os.path.isfile(logfile):
-    f = open(logfile, "x")
 
 load_dotenv(dotenv_path='.env')
 
+DB_LOCK = asyncio.Lock()
+
 # Servers
-keksrunde = int(os.environ.get('KEKSRUNDE'))
-bot_hoehle = int(os.environ.get('BOTHOEHLE'))
+KEKSRUNDE = int(os.environ.get('KEKSRUNDE'))
+BOT_HOEHLE = int(os.environ.get('BOTHOEHLE'))
 
 # Channels
-keksrunde_hauptchat = int(os.environ.get('KEKSRUNDE_HAUPTCHAT'))
-bot_hoehle_channel = int(os.environ.get('BOTHOEHLE_CMD_CHANNEL'))
-bot_log = int(os.environ.get('BOTLOG'))
+KEKSRUNDE_HAUPTCHAT = int(os.environ.get('KEKSRUNDE_HAUPTCHAT'))
+BOTHOEHLE_CMD_CHANNEL = int(os.environ.get('BOTHOEHLE_CMD_CHANNEL'))
+BOT_LOG_CHANNEL = int(os.environ.get('BOTLOG'))
+
+# Roles
+ADMIN_ROLE = int(os.environ.get("ADMIN_ROLE"))
+BOTBAKA_ADMIN_ROLE = int(os.environ.get("BOTBAKA_ADMIN_ROLE"))
 
 LOCAL_TZ = ZoneInfo("Europe/Berlin")
 
-bot = commands.Bot(command_prefix='/',Intents=discord.Intents.all())
+bot = commands.Bot(command_prefix="/", intents=discord.Intents.all())
 
 roleList = {
     "💚": "Green",
@@ -86,19 +91,20 @@ salutes = ["Rock on!", "Rock! (burp) And! (burp) Stone! (burp)", "Stone and Rock
 
 
 async def log(log_message):
-    timestamp = datetime.now()
+    timestamp = datetime.now(LOCAL_TZ)
     message = str(timestamp)+" - "+log_message+"\n\n"
-    channel = bot.get_channel(bot_log)
-
+    channel = bot.get_channel(BOT_LOG_CHANNEL)
+    if channel is None:
+        channel = await bot.fetch_channel(BOT_LOG_CHANNEL)
+    
     await channel.send(message)
-    with open(logfile, 'a') as file:
-        file.write(message)
 
 
-async def on_raw_member_remove(payload):
+@bot.event
+async def on_member_remove(member):
     guild = bot.get_guild(payload.guild_id)
     leaveMessage = payload.user.name+" just left the server "+guild.name
-    await log(leaveMessage)
+    await log(f"{member.name} just left the server {member.guild.name}")
 
 
 @bot.event
@@ -139,9 +145,6 @@ async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent):
 async def on_ready():
     await log('Bot started!')
 
-    # Extra after restarts
-    await checkBirthday()
-
     if not checkBirthday.is_running():
         checkBirthday.start()
     if not checkReminders.is_running():
@@ -150,10 +153,12 @@ async def on_ready():
         checkAlive.start()
 
 
-# USES TIMEZONE UTC! -1 hour compared to GMT+1/Berlin
 @tasks.loop(time=time(hour=1, tzinfo=LOCAL_TZ), reconnect=True)
 async def checkAlive():
-    channel = bot.get_channel(bot_log)
+    channel = bot.get_channel(BOT_LOG_CHANNEL)
+    if channel is None:
+        channel = await bot.fetch_channel(BOT_LOG_CHANNEL)
+    
     await channel.send(str(datetime.now()) + " - I am alive.")
 
 
@@ -164,19 +169,26 @@ async def checkBirthday():
     month = today.month
     # special handling for "LayDay"
     if day == 8 and month == 8:
-        channel = bot.get_channel(keksrunde_hauptchat)
+        channel = bot.get_channel(KEKSRUNDE_HAUPTCHAT)
+        if channel is None:
+            channel = await bot.fetch_channel(KEKSRUNDE_HAUPTCHAT)
         await channel.send(f"Happy LayDay <@{int(os.environ.get('LAY'))}>!")
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
-    cursor.execute("""
-        SELECT id, day, month FROM birthdays
-        WHERE day=? AND month=?
-    """, (day, month))
-    rows = cursor.fetchall()
-    connection.close()
+    async with DB_LOCK:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            with conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    SELECT id, day, month FROM birthdays
+                    WHERE day=? AND month=?
+                """, (day, month))
+                rows = cursor.fetchall()
+    
     if not rows:
         return
-    channel = bot.get_channel(keksrunde_hauptchat)
+
+    channel = bot.get_channel(KEKSRUNDE_HAUPTCHAT)
+    if channel is None:
+        channel = await bot.fetch_channel(KEKSRUNDE_HAUPTCHAT)
     for user_id, _, _ in rows:
         await channel.send(f"Happy Birthday <@{user_id}>!")
 
@@ -185,31 +197,36 @@ async def checkBirthday():
 async def checkReminders():
     """Check the database for due reminders and send them."""
     now = datetime.now(LOCAL_TZ)
-    connection = sqlite3.connect(DB_PATH)
-    cursor = connection.cursor()
-
-    cursor.execute("SELECT id, user_id, channel_id, remind_at, message FROM reminders WHERE remind_at <= ?", (now.isoformat(),))
-    rows = cursor.fetchall()
+    async with DB_LOCK:
+        with closing(sqlite3.connect(DB_PATH)) as conn:
+            with conn:
+                cursor = conn.cursor()
+                cursor.execute("""SELECT id, user_id, channel_id, remind_at,
+                message FROM reminders WHERE remind_at <= ?""", (now.isoformat(),))
+                rows = cursor.fetchall()
+    
     due_reminders = []
     for reminder_id, user_id, channel_id, remind_at_str, message in rows:
         remind_at = datetime.fromisoformat(remind_at_str)
 
-        if remind_at <= now:  # time reached
+        if remind_at <= now:
             channel = bot.get_channel(channel_id)
+            if channel is None:
+                channel = await bot.fetch_channel(channel_id)
             user = await bot.fetch_user(user_id)
             if channel and user:
                 await channel.send(f"Reminder by {user.mention}: {message}")
-
-            due_reminders.append(reminder_id)
-
+                due_reminders.append(reminder_id)
+    
     if due_reminders:
-        cursor.executemany("DELETE FROM reminders WHERE id=?", [(reminder,) for reminder in due_reminders])
-        connection.commit()
+        async with DB_LOCK:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                with conn:
+                    cursor = conn.cursor()
+                    cursor.executemany("DELETE FROM reminders WHERE id=?", [(reminder,) for reminder in due_reminders])
 
-    connection.close()
 
-
-@bot.slash_command(guild_ids=[bot_hoehle, keksrunde], description='Add your birthday as a reminder for your senile friends.')
+@bot.slash_command(guild_ids=[BOT_HOEHLE, KEKSRUNDE], description='Add your birthday as a reminder for your senile friends.')
 async def add_birthday(
     ctx,
     day: Option(int, "Day"),  # type: ignore
@@ -224,32 +241,28 @@ async def add_birthday(
         await ctx.respond("Oh look, we got ourselves a comedian here.")
         return
 
-    if 0 <= month < len(month_days):
-        if not 0 < day <= month_days[month]:
+    if 1 <= month <= 12:
+        if not 1 <= day <= month_days[month]:
             await ctx.respond(calendar.month_name[month]+" doesn't have "+str(day)+" days.", ephemeral=True)
             return
 
         if user is None:
             user = ctx.author
 
-        async with asyncio.Lock():
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
+        async with DB_LOCK:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                with conn:
+                    cur = conn.cursor()
+                    # Check if user is already added
+                    cur.execute("SELECT id FROM birthdays WHERE id=?", (str(user.id),))
+                    existing = cur.fetchone()
 
-            # Check if user already has a birthday entry
-            cur.execute("SELECT id FROM birthdays WHERE id=?", (str(user.id),))
-            existing = cur.fetchone()
-            if existing:
-                await ctx.respond("You already added yourself.", ephemeral=True)
-                conn.close()
-                return
-
-            cur.execute("INSERT INTO birthdays (id, day, month) VALUES (?, ?, ?)",
-                (str(user.id), day, month)
-            )
-
-            conn.commit()
-            conn.close()
+                    if not existing:
+                        cur.execute("INSERT INTO birthdays (id, day, month) VALUES (?, ?, ?)", (str(user.id), day, month))
+            
+        if existing:
+            await ctx.respond(f"{user.name}'s birthday is already added.", ephemeral=True)
+            return
 
         await ctx.respond("Birthday saved for "+user.name)
 
@@ -257,7 +270,7 @@ async def add_birthday(
         await ctx.respond("Incorrect month value provided.", ephemeral=True)
 
 
-@bot.slash_command(guild_ids=[bot_hoehle, keksrunde], description='Add a reminder for yourself or others (assumes Western European Time!!)')
+@bot.slash_command(guild_ids=[BOT_HOEHLE, KEKSRUNDE], description='Add a reminder for yourself or others (assumes Western European Time!!)')
 async def add_reminder(
     ctx,
     reminder_message: Option(str, "Your reminder message"), # type: ignore
@@ -284,45 +297,44 @@ async def add_reminder(
             await ctx.respond("The specified date and time must be in the future.", ephemeral=True)
             return
 
-        lock = asyncio.Lock()
-        async with lock:
-            connection = sqlite3.connect(DB_PATH)
-            cursor = connection.cursor()
-            cursor.execute("""
-                INSERT INTO reminders (user_id, channel_id, remind_at, message)
-                VALUES (?, ?, ?, ?)
-                """, (ctx.author.id, ctx.channel.id, local_dt.astimezone(ZoneInfo("UTC")).isoformat(), reminder_message))
-            connection.commit()
-            connection.close()
+        async with DB_LOCK:
+            with closing(sqlite3.connect(DB_PATH)) as conn:
+                with conn:
+                    cursor = conn.cursor()
+                    cursor.execute("""
+                        INSERT INTO reminders (user_id, channel_id, remind_at, message)
+                        VALUES (?, ?, ?, ?)
+                        """, (ctx.author.id, ctx.channel.id, local_dt.isoformat(), reminder_message))
 
         await ctx.respond(f'Reminder "{reminder_message}" saved for {ctx.author.name} at {local_dt.strftime("%H:%M %d.%m.%Y")}')
 
     except ValueError:
-        await ctx.respond('Bad formatting. Parameters: <reminder_message>, dd.mm.yyyy, MM:HH', ephemeral=True)
+        await ctx.respond('Bad formatting. Parameters: <reminder_message>, dd.mm.yyyy, HH:MM', ephemeral=True)
 
 
 @bot.slash_command(description='Roll dices, duh!')
 async def roll(ctx, diceroll: str):
     given_command = diceroll
     try:
-        if '+' in diceroll:
-            count, _, diceroll = diceroll.partition('d')
-            size, _, modifier = diceroll.partition('+')
+        match = re.fullmatch(r"(\d*)d(\d+)([+-]\d+)?", diceroll)
 
-            if not count.isnumeric() and not size.isnumeric() and not modifier.isnumeric():
-                await ctx.respond('Rolling '+given_command+':\n'+'Bad formatting. Format: NdN[+N]')
-                return
-        else:
-            count, _, size = diceroll.partition('d')
+        if not match:
+            await ctx.respond("Rolling " + given_command + ":\nBad formatting. Format: NdN[+N/-N]")
+            return
 
-        count = int(count)
-        size = int(size)
+        count = int(match.group(1) or 1)
+        size = int(match.group(2))
+        modifier = int(match.group(3) or 0)
 
-        if count > 100:
-            await ctx.respond('Rolling '+given_command+':\n'+"I don't have that many dices. Max number is 100.")
+        if count < 1 or size < 1:
+            await ctx.respond("Rolling "+given_command+":\n"+"Number of dices and size cannot be negative.")
+            return
+
+        if count > 150:
+            await ctx.respond("Rolling "+given_command+":\n"+"I don't have that many dices. Max number is 150.")
             return
         if size > 1000:
-            await ctx.respond('Rolling '+given_command+':\n'+"There is no such thing as a d"+str(size)+". Max size is 1000.")
+            await ctx.respond("Rolling "+given_command+":\n"+"There is no such thing as a d"+str(size)+". Max size is 1000.")
             return
 
         nums = []
@@ -333,9 +345,11 @@ async def roll(ctx, diceroll: str):
         sum_nums = sum(nums)
         nums_str =  [str(x) for x in nums]
 
-        if '+' in given_command:
-            mod_sum = str(sum_nums+int(modifier))
-            await ctx.respond('Rolling '+given_command+':\n'+' '.join(nums_str) + ' = '+str(sum_nums)+' + mod('+modifier+') = ' + mod_sum)
+        if modifier != 0:
+            mod_sum = str(sum_nums+modifier)
+            sign = "+" if modifier > 0 else "-"
+            await ctx.respond("Rolling " + given_command + ":\n" + " ".join(nums_str) +
+                " = " + str(sum_nums) + " " + sign + " " + str(abs(modifier)) + " = " + str(mod_sum))
         else:
             await ctx.respond('Rolling '+given_command+':\n'+' '.join(nums_str) + ' = '+str(sum_nums))
     except ValueError:
@@ -346,6 +360,9 @@ async def roll(ctx, diceroll: str):
 async def sr_roll(ctx, count: int, ex: bool):
     if not str(count).isnumeric():
         await ctx.respond('Bad formatting. Format: N [ex]')
+        return
+    if count < 1:
+        await ctx.respond("Minimum dice amount is 1.")
         return
     if count > 150:
         await ctx.respond("I don't have that many dice. Max number is 150.")
@@ -391,35 +408,33 @@ async def rock_and_stone(ctx):
 # ADMIN COMMANDS
 ###############################################
 
-@bot.slash_command(guild_ids=[keksrunde], description='Print role message to react to.')
-@commands.has_any_role("Wise Wolf", "Obaka")
+@bot.slash_command(guild_ids=[KEKSRUNDE, BOT_HOEHLE], description='Print role message to react to.')
+@commands.has_any_role(ADMIN_ROLE, BOTBAKA_ADMIN_ROLE)
 async def printrolemessage(ctx):
+    global role_message_id
     role_list = "Available roles for self-enroll:\n\n"
-    if ctx.guild_id == keksrunde:
+    if ctx.guild_id == KEKSRUNDE:
         # Ignore test role "Green"
         role_list += "\n".join(f"{emoji} - {role}" for emoji, role in roleList.items() if role != "Green")
     else:
         role_list += "\n".join(f"{emoji} - {role}" for emoji, role in roleList.items())
 
-    await ctx.respond("Sending role message...", ephemeral=True)
+    # await ctx.respond("Sending role message...", ephemeral=True)
     message_obj = await ctx.send(role_list)
 
     for emoji, role in roleList.items():
-        if ctx.guild_id != keksrunde or role != "Green":
+        if ctx.guild_id != KEKSRUNDE or role != "Green":
             await message_obj.add_reaction(emoji)
 
     role_message_id = message_obj.id
-    with open(role_message_file, 'w') as file:
-        role_message.append({
-            "role_message_id": role_message_id,
-        })
-        json.dump(role_message, file)
+    with open(ROLE_MESSAGE_FILE, 'w') as file:
+        json.dump([{"role_message_id": role_message_id}], file)
 
 
 # Bans also users who are not on the server (yet) :))))
-@bot.slash_command(guild_ids=[bot_hoehle, keksrunde], description='Yeetus banitus :)')
+@bot.slash_command(guild_ids=[BOT_HOEHLE, KEKSRUNDE], description='Yeetus banitus :)')
 @commands.has_permissions(ban_members=True)
-@commands.has_any_role("Wise Wolf", "Endless Admin", "Obaka")
+@commands.has_any_role(ADMIN_ROLE, BOTBAKA_ADMIN_ROLE)
 async def yeet_and_ban(ctx, user_id: str):
     try:
         user_id = int(user_id)
@@ -437,11 +452,10 @@ async def yeet_and_ban(ctx, user_id: str):
         await ctx.respond(f"Failed to ban user: {e}", ephemeral=True)
 
 
-@bot.slash_command(guild_ids=[bot_hoehle], description='Shutdown Bot.')
-@commands.has_any_role("Wise Wolf", "Obaka")
+@bot.slash_command(guild_ids=[BOT_HOEHLE], description='Shutdown Bot.')
+@commands.has_any_role(ADMIN_ROLE, BOTBAKA_ADMIN_ROLE)
 async def shutdown(ctx):
-    await ctx.respond('Shutting down...')
-    await log('Bot was shut down.')
+    await ctx.respond('Bot was shut down.')
     await bot.close()
     sys.exit(0)
 

@@ -6,7 +6,7 @@ StartLimitIntervalSec=60
 
 [Service]
 WorkingDirectory=/home/ubuntu/discordbot
-ExecStart=/usr/bin/docker compose up --no-recreate --remove-orphans
+ExecStart=/usr/bin/docker compose up --no-recreate --remove-orphans -d
 ExecStop=/usr/bin/docker compose down
 Restart=on-failure
 RestartSec=5
